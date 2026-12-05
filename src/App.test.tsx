@@ -16,7 +16,7 @@ interface SceneHarness {
   events: SceneEvent[];
 }
 
-const sceneHarness = vi.hoisted(() => ({ instances: [] as SceneHarness[] }));
+const sceneHarness = vi.hoisted(() => ({ instances: [] as SceneHarness[], failRenderer: false }));
 
 // Exercise React and the real game engine through the renderer's public callbacks.
 // No canvas, WebGL context, browser driver, or network is created by this double.
@@ -28,6 +28,7 @@ vi.mock('./game/scene', () => ({
     events: SceneEvent[] = [];
 
     constructor(_container: HTMLElement, options: SceneOptions) {
+      if (sceneHarness.failRenderer) throw new Error("WebGL unavailable");
       this.options = options;
       this.player = options.initialPlayer ?? { x: 0, z: 5 };
       sceneHarness.instances.push(this);
@@ -61,6 +62,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   localStorage.clear();
   sceneHarness.instances.length = 0;
+  sceneHarness.failRenderer = false;
 });
 afterEach(() => {
   cleanup();
@@ -257,4 +259,200 @@ describe('island life through the app', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Move furniture left' }));
     expect(persisted().room.find((piece) => piece.id === 'starter-table')?.x).toBe(.5);
   });
+});
+
+describe('island settings and fishing', () => {
+  const button = (name: string | RegExp) => screen.getByRole('button', { name });
+  const settings = () => {
+    fireEvent.click(button('Open island phone'));
+    fireEvent.click(button('Settings'));
+  };
+
+  it('saves a trimmed name and dusk preferences, and only clears progress after confirmation', () => {
+    const state = createNewGame();
+    state.name = 'Alder';
+    state.bells = 6000;
+    state.inventory.peach = 2;
+    seed(state);
+    render(<App />);
+    settings();
+    const name = screen.getByLabelText('ISLAND NAME');
+    fireEvent.change(name, { target: { value: '   ' } });
+    fireEvent.click(button('Save island name'));
+    expect(persisted().name).toBe('Alder');
+    fireEvent.change(name, { target: { value: '  Fern  ' } });
+    fireEvent.click(button('Save island name'));
+    fireEvent.click(button('Sunset'));
+    fireEvent.click(button('Further'));
+    fireEvent.click(button('Island sounds'));
+    const settingsSaved = persisted();
+    expect(settingsSaved).toMatchObject({ name: 'Fern', timeOfDay: 'sunset', bells: 6000 });
+    expect(settingsSaved.sound).toBe(!state.sound);
+    expect(scene().snapshot.timeOfDay).toBe('sunset');
+    fireEvent.click(button('Start a new island'));
+    fireEvent.click(button('Keep my island'));
+    expect(persisted().inventory.peach).toBe(2);
+    fireEvent.click(button('Start a new island'));
+    fireEvent.click(button('Start fresh'));
+    const fresh = persisted();
+    expect(fresh.inventory.peach).toBe(0);
+    expect(fresh.name).toBe(createNewGame().name);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('distinguishes a premature reel, a landed fish, an escape, and a canceled cast', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.1);
+    const state = createNewGame();
+    state.tool = 'rod';
+    state.sound = true;
+    seed(state);
+    render(<App />);
+    interact('fish-1');
+    expect(button(/Wait for the bobber/)).toBeTruthy();
+    press('e');
+    expect(screen.getByRole('status').textContent).toContain('too soon');
+    expect(persisted().inventory.fish).toBe(0);
+    interact('fish-1');
+    act(() => vi.advanceTimersByTime(3000));
+    fireEvent.click(button(/Reel it in/));
+    expect(screen.getByRole('dialog', { name: 'Your catch' })).toBeTruthy();
+    press('Enter');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    const landed = persisted();
+    expect(landed.inventory.fish).toBe(1);
+    expect(landed.gathered).toContain('fish-1');
+
+    interact('fish-2');
+    act(() => vi.advanceTimersByTime(3000));
+    act(() => vi.advanceTimersByTime(1800));
+    expect(screen.getByRole('status').textContent).toContain('It got away');
+    interact('fish-2');
+    fireEvent.click(button('Put away'));
+    expect(screen.queryByText(/Wait for the bobber/)).toBeNull();
+    interact('fish-2');
+    press('Escape');
+    expect(screen.queryByText(/Wait for the bobber/)).toBeNull();
+    expect(persisted().inventory.fish).toBe(1);
+  });
+});
+
+describe('island economy', () => {
+  const button = (name: string | RegExp) => screen.getByRole('button', { name });
+  const close = () => fireEvent.click(button('Close panel'));
+  const phone = (destination: string) => {
+    fireEvent.click(button('Open island phone'));
+    fireEvent.click(button(destination));
+  };
+
+  it('sells resources without selling seeds and awards each milestone once', () => {
+    const state = createNewGame();
+    state.inventory = { peach: 2, wood: 1, stone: 1, shell: 1, fish: 1, butterfly: 1, flower: 3 };
+    state.lifetime.gathered = 5;
+    seed(state);
+    render(<App />);
+    interact('shop');
+    fireEvent.click(button('Garden'));
+    fireEvent.click(button(/3 seeds/));
+    expect(persisted().inventory.flower).toBe(6);
+    fireEvent.click(button('Sell items'));
+    fireEvent.click(button(/It’s a deal/));
+    const afterSale = persisted();
+    expect(afterSale.inventory).toMatchObject({ peach: 0, wood: 0, stone: 0, shell: 0, fish: 0, butterfly: 0, flower: 6 });
+    expect((button('Come back with something to sell') as HTMLButtonElement).disabled).toBe(true);
+    close();
+
+    press('g');
+    const claimable = screen.getByText('Pocketful of possibilities').closest('.journal-task') as HTMLElement;
+    fireEvent.click(within(claimable).getByRole('button', { name: 'Collect 300' }));
+    expect((within(claimable).getByRole('button', { name: 'Claimed' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(persisted().completed).toContain('gather-five');
+    expect(persisted().bells).toBe(afterSale.bells + 300);
+    close();
+    press('f');
+    const flowers = button(/flower seeds in pockets/);
+    fireEvent.click(flowers);
+    expect(persisted().inventory.flower).toBe(5);
+    expect(persisted().decorations.some((piece) => piece.kind === 'flowers')).toBe(true);
+  });
+
+  it('disables unaffordable purchases and expands the cottage only after the debt is settled', () => {
+    const state = createNewGame();
+    state.bells = 700;
+    state.homeDebt = 700;
+    seed(state);
+    render(<App />);
+    phone('My home');
+    fireEvent.click(button('Pay 500 bells'));
+    expect(persisted().homeDebt).toBe(200);
+    expect(persisted().homeLevel).toBe(0);
+    fireEvent.click(button('Pay as much as I can'));
+    expect(screen.getByText('Paid in full!')).toBeTruthy();
+    expect(persisted().homeLevel).toBe(1);
+    expect(persisted().bells).toBe(0);
+    fireEvent.click(button('Walk home'));
+    expect(scene().events).toContainEqual(expect.objectContaining({ action: 'visit', id: 'home' }));
+    interact('shop');
+    expect((button(/Woven chair/) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(button('Garden'));
+    expect((button(/3 seeds/) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+it('routes tool shortcuts around modals and keeps in-memory play when storage refuses saves', () => {
+  const state = createNewGame();
+  state.sound = true;
+  seed(state);
+  render(<App />);
+  const choice = () => screen.queryByRole('dialog', { name: 'Choose your tool' });
+  const button = (name: string | RegExp) => screen.getByRole('button', { name });
+  fireEvent.pointerDown(document.body);
+  press('Tab');
+  expect(choice()).not.toBeNull();
+  press('Tab', false);
+  expect(choice()).toBeNull();
+  fireEvent.click(button('Choose a tool'));
+  fireEvent.click(within(choice()!).getByRole('button', { name: /Fishing rod/ }));
+  expect(persisted().tool).toBe('rod');
+  press('4');
+  expect(persisted().tool).toBe('shovel');
+  for (const [id, label] of [
+    ['mabel', 'Talk'], ['home', 'Go inside'], ['shop', 'Go shopping'],
+    ['peach-1', 'Shake tree'], ['fish-1', 'Cast line'], ['rock-1', 'Hit rock'],
+    ['butterfly-1', 'Catch'], ['shell-1', 'Pick up'],
+  ]) {
+    act(() => scene().options.onNear(entity(id)));
+    expect(button(new RegExp(label))).toBeTruthy();
+  }
+  for (const [kind, label] of [['exit', 'Go outside'], ['bed', 'Rest']] as const) {
+    act(() => scene().options.onNear({ id: kind, kind, x: 0, z: 0, name: label }));
+    expect(button(new RegExp(label))).toBeTruthy();
+  }
+  act(() => scene().options.onNear(null));
+  press('p');
+  fireEvent.click(button('How to play'));
+  expect(screen.getByText('Welcome to island life.')).toBeTruthy();
+  press('Escape');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const saved = localStorage.getItem(STORAGE_KEY);
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('Full', 'QuotaExceededError'); });
+  press('2');
+  act(() => vi.advanceTimersByTime(10000));
+  expect(screen.getByText('Save unavailable')).toBeTruthy();
+  expect(scene().snapshot.tool).toBe('net');
+  fireEvent.click(button('Open island phone'));
+  fireEvent.click(button('Settings'));
+  expect(screen.getByText('Saving is unavailable. Keep this tab open to retain your progress.')).toBeTruthy();
+  window.dispatchEvent(new Event('pagehide'));
+  expect(localStorage.getItem(STORAGE_KEY)).toBe(saved);
+});
+
+it('shows a recovery option if the 3D renderer fails before saving progress', () => {
+  const state = createNewGame();
+  state.bells = 800;
+  seed(state);
+  sceneHarness.failRenderer = true;
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  render(<App />);
+  expect(screen.getByRole('button', { name: /try again/i })).toBeTruthy();
+  expect(persisted().bells).toBe(800);
 });
