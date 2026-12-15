@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, test, vi } from "vitest";
-import { Raycaster, Vector3, type Object3D, type OrthographicCamera, type Scene } from "three";
+import { Ray, Raycaster, Vector3, type Object3D, type OrthographicCamera, type Scene } from "three";
 import { HomeInterior } from "../src/game/interior";
 import { IslandScene } from "../src/game/scene";
 import type { FurnitureKind, SceneSnapshot } from "../src/game/types";
@@ -52,6 +52,11 @@ test("the cottage builds each furnishing, changes footprint on upgrade, and pres
     expect(room.group.getObjectByName("bed (piece-0)")).toBe(original);
     room.sync([rug], 0);
     expect(room.group.getObjectByName("bed (piece-0)")).toBeUndefined();
+    // A six-bed dormitory has enough floor for the occupants, but not for a seventh bed.
+    room.sync([-2.2, 0, 2.2].flatMap((x, column) => [-1.85, .95].map((z, row) => ({
+      id: `dorm-${column}-${row}`, kind: "bed" as const, x, z, rotation: 0,
+    }))), 0);
+    expect(room.getPlacement("bed", { x: 0, z: 2.8 })).toBeNull();
   } finally {
     room.dispose();
   }
@@ -59,6 +64,9 @@ test("the cottage builds each furnishing, changes footprint on upgrade, and pres
 });
 
 test("island scene releases movement on blur and preserves outdoor position across home visits", () => {
+  boundary.render.mockClear();
+  boundary.dispose.mockClear();
+  boundary.resize.mockClear();
   const surface = document.createElement("div");
   Object.defineProperties(surface, { clientWidth: { value: 800 }, clientHeight: { value: 600 } });
   document.body.appendChild(surface);
@@ -92,6 +100,8 @@ test("island scene releases movement on blur and preserves outdoor position acro
     scene.sync({ ...snap, paused: true });
     expect(input("s")).toBe(true);
     step(8);
+    scene.interact();
+    expect(onInteract).not.toHaveBeenCalled();
     expect(scene.getPlayerPosition()).toEqual(afterBlur);
     scene.sync(snap);
     const flower = { id: "flower-1", kind: "flowers" as const, x: 2.5, z: 3 };
@@ -193,7 +203,43 @@ test("island scene releases movement on blur and preserves outdoor position acro
     step(6);
     expect(onInteract).toHaveBeenLastCalledWith(expect.objectContaining({ id: tree.id }));
 
-    scene.sync({ ...snap, location: "home", room: [{ id: "oak", kind: "chair", x: 1, z: -1, rotation: 1 }] });
+    scene.setPlayer(PLAYER_START);
+    const grass = scene.getDecorationPosition();
+    expect(grass).not.toBeNull();
+    expect(Math.hypot(grass!.x - PLAYER_START.x, grass!.z - PLAYER_START.z)).toBeGreaterThan(1);
+    const lawnDecor = { id: "bench", kind: "bench" as const, ...grass! };
+    scene.sync({ ...snap, decorations: [lawnDecor] });
+    const alternative = scene.getDecorationPosition();
+    expect(alternative).not.toBeNull();
+    expect(Math.hypot(alternative!.x - lawnDecor.x, alternative!.z - lawnDecor.z)).toBeGreaterThanOrEqual(2);
+    scene.setPlayer({ x: 80, z: 80 });
+    expect(scene.getDecorationPosition()).toBeNull();
+    scene.setPlayer(PLAYER_START);
+
+    hits.mockReturnValue([]);
+    const floor = vi.spyOn(Ray.prototype, "intersectPlane");
+    floor.mockImplementation((_plane, point) => point.set(1.2, 0, 4.2));
+    pointer("pointerdown");
+    pointer("pointerup");
+    step(20);
+    expect(scene.getPlayerPosition().x).toBeGreaterThan(PLAYER_START.x);
+    floor.mockReturnValue(null);
+    const beforeMiss = scene.getPlayerPosition();
+    pointer("pointerup");
+    step(5);
+    expect(scene.getPlayerPosition()).toEqual(beforeMiss);
+
+    const home = { ...snap, location: "home" as const, room: [
+      { id: "oak", kind: "chair" as const, x: 1, z: -1, rotation: 1 },
+      { id: "bed", kind: "bed" as const, x: -2, z: -1, rotation: 0 },
+    ] };
+    scene.sync(home);
+    const insideStart = scene.getPlayerPosition();
+    scene.setWaypoint(100, -100);
+    step(15);
+    expect(scene.getPlayerPosition().z).toBeLessThan(insideStart.z);
+    scene.sync(snap);
+    scene.sync(home);
     step(1);
     const chair = findObject((object) => object.userData.furnitureId === "oak");
     hits.mockReturnValue(hit(chair));
@@ -203,9 +249,114 @@ test("island scene releases movement on blur and preserves outdoor position acro
     pointer("pointerup");
     expect(onFurnitureSelect).toHaveBeenCalledWith("oak");
     hits.mockReturnValue([]);
-    scene.visit("home-exit");
+    floor.mockImplementation((_plane, point) => point.set(0, 0, 3.1));
+    pointer("pointerdown");
+    pointer("pointerup");
     step(30);
     expect(onExitHome).toHaveBeenCalledOnce();
+
+    scene.visit("bed");
+    step(60);
+    expect(onInteract).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "bed" }));
+    scene.visit("home-exit");
+    step(70);
+    expect(onExitHome).toHaveBeenCalledTimes(2);
+
+    const shop = WORLD_ENTITIES.find((entity) => entity.id === "shop")!;
+    scene.setPlayer({ x: shop.x + 1, z: shop.z + 3 });
+    scene.visit(shop.id);
+    expect(scene.getPlayerPosition()).not.toEqual({ x: shop.x + 1, z: shop.z + 3 });
+    scene.sync({ ...home, homeLevel: 1 });
+    expect(boundary.resize).toHaveBeenCalledWith(800, 600, false);
+    scene.sync(snap);
+    step(60);
+    expect(onInteract).toHaveBeenLastCalledWith(expect.objectContaining({ id: shop.id }));
+
+    const shell = WORLD_ENTITIES.find((entry) => entry.id === "shell-1")!;
+    scene.setPlayer({ x: shell.x, z: shell.z });
+    step(1);
+    onInteract.mockClear();
+    input("e", "keydown", true);
+    expect(onInteract).not.toHaveBeenCalled();
+    input(" ");
+    expect(onInteract).toHaveBeenLastCalledWith(expect.objectContaining({ id: shell.id }));
+    scene.sync({ ...snap, timeOfDay: "night", decorations: [
+      { id: "lantern", kind: "lantern", x: -2, z: 1 },
+      { id: "bench", kind: "bench", x: 2, z: 1 },
+    ] });
+    step(4);
+    scene.sync({ ...snap, timeOfDay: "night", decorations: [
+      { id: "lantern", kind: "lantern", x: -2, z: 1 },
+      { id: "bench", kind: "bench", x: 2, z: 1 },
+    ] });
+    scene.sync(snap);
+    scene.setPlayer(PLAYER_START);
+    step(1);
+    const butterflyMesh = findObject((object) => object.userData.entityId === butterfly.id);
+    hits.mockReturnValue(hit(butterflyMesh));
+    scene.setPlayer({ x: butterfly.x, z: butterfly.z + 3 });
+    onInteract.mockClear();
+    pointer("pointerdown");
+    pointer("pointerup");
+    expect(onInteract).not.toHaveBeenCalled();
+    step(36);
+    expect(onInteract).toHaveBeenLastCalledWith(expect.objectContaining({ id: butterfly.id }));
+    hits.mockReturnValue(hit(butterflyMesh));
+    scene.sync({ ...snap, gathered: [butterfly.id] });
+    pointer("pointermove");
+    expect(canvas.style.cursor).toBe("default");
+    hits.mockReturnValue([]);
+
+    const shortRoute = { x: 2.2, z: 4.2 };
+    scene.sync(snap);
+    scene.setPlayer(PLAYER_START);
+    scene.setWaypoint(shortRoute.x, shortRoute.z);
+    scene.sync({ ...snap, decorations: [
+      { id: "late-lantern", kind: "lantern", x: PLAYER_START.x + .47, z: PLAYER_START.z },
+    ] });
+    step(1);
+    const aroundLantern = scene.getPlayerPosition();
+    expect(aroundLantern.x).toBeGreaterThan(PLAYER_START.x);
+    expect(aroundLantern.z).not.toBeCloseTo(PLAYER_START.z);
+    expect(Math.hypot(aroundLantern.x - (PLAYER_START.x + .47), aroundLantern.z - PLAYER_START.z)).toBeGreaterThanOrEqual(.42);
+    scene.sync(snap);
+    step(20);
+    expect(scene.getPlayerPosition().x).toBeCloseTo(shortRoute.x, 0);
+    scene.setWaypoint(100, 70);
+    step(4);
+    expect(scene.getPlayerPosition().x).toBeGreaterThan(shortRoute.x - .5);
+    // A later yard edit can block the exact route an NPC is already walking.
+    const maple = findObject((object) => object.userData.entityId === "mabel");
+    scene.setPlayer({ x: -7, z: -2 });
+    let previous = maple.position.clone();
+    let delta = new Vector3();
+    for (let i = 0; i < 120 && delta.lengthSq() < .0001; i++) {
+      previous = maple.position.clone();
+      step(1);
+      delta.set(maple.position.x - previous.x, 0, maple.position.z - previous.z);
+    }
+    expect(delta.length()).toBeGreaterThan(.01);
+    const beforeFence = maple.position.clone();
+    const fence = beforeFence.clone().addScaledVector(delta.normalize(), .43);
+    scene.sync({ ...snap, decorations: [{ id: "npc-lantern", kind: "lantern", x: fence.x, z: fence.z }] });
+    step(1);
+    expect(maple.position.x).toBe(beforeFence.x);
+    expect(maple.position.z).toBe(beforeFence.z);
+    scene.sync(snap);
+    scene.setPlayer({ x: 6.85, z: -3.45 });
+    const bridgeFrom = scene.getPlayerPosition();
+    input("ArrowLeft");
+    step(2);
+    input("ArrowLeft", "keyup");
+    expect(scene.getPlayerPosition().x).toBeLessThan(bridgeFrom.x);
+    input("ArrowRight");
+    step(2);
+    input("ArrowRight", "keyup");
+    expect(scene.getPlayerPosition().x).toBeCloseTo(bridgeFrom.x, 1);
+    input("ArrowDown");
+    step(2);
+    input("ArrowDown", "keyup");
+    expect(scene.getPlayerPosition().z).toBeGreaterThan(bridgeFrom.z);
   } finally {
     scene.destroy();
     surface.remove();
@@ -213,5 +364,8 @@ test("island scene releases movement on blur and preserves outdoor position acro
     vi.unstubAllGlobals();
   }
   expect(boundary.dispose).toHaveBeenCalledOnce();
+  const renders = boundary.render.mock.calls.length;
+  step(1); // Even a frame already queued by the browser must never draw after disposal.
+  expect(boundary.render).toHaveBeenCalledTimes(renders);
   expect(surface.querySelector("canvas")).toBeNull();
 });

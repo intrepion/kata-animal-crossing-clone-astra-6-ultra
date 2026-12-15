@@ -389,3 +389,72 @@ test('new progression persists and malformed progression cannot enter the game',
     assert.deepEqual(loadGame(), createNewGame());
   }
 });
+
+test('rejects unsafe arithmetic without spending, harvesting, or advancing the day', () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const base = createNewGame();
+  const crowdedBag = { ...base, inventory: { ...base.inventory, peach: max } };
+  assert.strictEqual(interactWith(crowdedBag, tree).state, crowdedBag);
+  const fullJournal = { ...base, lifetime: { ...base.lifetime, gathered: max, planted: max } };
+  assert.strictEqual(interactWith(fullJournal, tree).state, fullJournal);
+  assert.strictEqual(placeDecoration(fullJournal, 'flowers', { x: 1, z: 2 }).state, fullJournal);
+  const fullCabinet = { ...base, furniture: { ...base.furniture, table: max } };
+  assert.strictEqual(buyFurniture(fullCabinet, 'table').state, fullCabinet);
+  assert.strictEqual(returnFurniture(fullCabinet, 'starter-table').state, fullCabinet);
+  const lastDay = { ...base, day: max };
+  assert.strictEqual(nextDay(lastDay), lastDay);
+  const pending = { ...base, inventory: { ...base.inventory, peach: 3 }, requests: { mabel: { day: 1, delivered: false } } };
+  const fullPurse = { ...pending, bells: max };
+  const maxFriendship = { ...pending, friendships: { mabel: max } };
+  assert.strictEqual(fulfillRequest(fullPurse, 'mabel').state, fullPurse);
+  assert.strictEqual(fulfillRequest(maxFriendship, 'mabel').state, maxFriendship);
+});
+
+test('returns suitable feedback for a single treasure, wrong tools, and non-resource interactions', () => {
+  const before = createNewGame();
+  assert.match(sellItems({ ...before, inventory: { ...before.inventory, shell: 1 } }).message, /Sold 1 treasure for 80/);
+  const entity = (kind: WorldEntity['kind']): WorldEntity => ({ id: kind, kind, x: 1, z: 2, name: kind });
+  assert.equal(interactWith(before, entity('shop')).kind, 'shop');
+  assert.equal(interactWith(before, entity('home')).kind, 'home');
+  assert.equal(interactWith(before, entity('exit')).kind, 'info');
+  for (const [kind, tool, expected] of [
+    ['tree', 'rod', /empty hands to shake this tree/],
+    ['rock', 'net', /shovel to tap this rock/],
+    ['shell', 'net', /empty hands to pick up this seashell/],
+  ] as const) {
+    const state = { ...before, tool };
+    const attempt = interactWith(state, entity(kind));
+    assert.strictEqual(attempt.state, state);
+    assert.match(attempt.message, expected);
+  }
+});
+
+test('handles neighbors with missing migrated counters and preserves a previously opened request', () => {
+  const base = createNewGame();
+  const maple: WorldEntity = { id: 'mabel', kind: 'villager', name: 'Maple', x: 1, z: 2 };
+  const legacy = { ...base, friendships: {}, requests: {} };
+  assert.equal(getVillagerDialogue(legacy, 'mabel').friendship, 0);
+  assert.equal(getVillagerDialogue(legacy, 'unknown').speaker, 'Neighbor');
+  assert.strictEqual(fulfillRequest(legacy, 'unknown').state, legacy);
+  assert.equal(interactWith(legacy, maple).state.friendships.mabel, 1);
+  const started = { ...legacy, requests: { mabel: { day: 1, delivered: false }, pip: { day: 1, delivered: false } } };
+  const greeted = interactWith(started, maple).state;
+  assert.strictEqual(greeted.requests, started.requests);
+  assert.strictEqual(greeted.friendships, started.friendships);
+  assert.deepEqual(greeted.met, ['Maple']);
+  assert.match(fulfillRequest(started, 'pip').message, /1 river fish\./);
+  assert.match(getVillagerDialogue({ ...greeted, friendships: { mabel: 8 } }, 'mabel').message, /favorite neighbor/);
+  assert.equal(fulfillRequest({ ...started, inventory: { ...base.inventory, peach: 3 } }, 'mabel').state.friendships.mabel, 3);
+});
+
+test('keeps the upgraded doorway clear and does not mutate ownership for invalid or unchanged moves', () => {
+  const base = createNewGame();
+  const upgraded: GameState = { ...base, homeLevel: 1, room: [], furniture: { ...base.furniture, chair: 1 } };
+  assert.match(placeFurniture(upgraded, 'chair', { x: 0, z: 3.6 }).message, /doorway/);
+  const invalid = 'dollhouse' as keyof GameState['furniture'];
+  assert.strictEqual(buyFurniture(upgraded, invalid).state, upgraded);
+  assert.strictEqual(placeFurniture(upgraded, invalid, { x: 2, z: 1 }).state, upgraded);
+  assert.strictEqual(moveFurniture(base, 'missing', { x: 1, z: 2 }).state, base);
+  const table = base.room.find((piece) => piece.kind === 'table')!;
+  assert.strictEqual(moveFurniture(base, table.id, table, table.rotation).state, base);
+});

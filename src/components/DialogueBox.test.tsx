@@ -80,3 +80,27 @@ describe('DialogueBox keyboard conversation', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 });
+
+it('reveals speech on click and honors a hovered or focused choice', () => {
+  const first = vi.fn(), second = vi.fn();
+  const close = vi.fn();
+  const view = render(<DialogueBox speaker="Maple" message={greeting} onClose={close} choices={[
+    { label: 'First answer', action: first },
+    { label: 'Second answer', action: second },
+  ]} />);
+  fireEvent.click(screen.getByRole('button', { name: /Continue/ }));
+  fireEvent.mouseEnter(screen.getByRole('button', { name: /Second answer/ }));
+  press('e');
+  expect(second).toHaveBeenCalledOnce();
+  fireEvent.focus(screen.getByRole('button', { name: /First answer/ }));
+  press('e');
+  expect(first).toHaveBeenCalledOnce();
+  view.rerender(<DialogueBox speaker="Maple" message="Until tomorrow." onClose={close} />);
+  const bubble = screen.getByRole('dialog').querySelector('.speech-bubble');
+  expect(bubble).toBeTruthy();
+  fireEvent.click(bubble!);
+  expect(screen.getByText('Until tomorrow.')).toBeTruthy();
+  expect(close).not.toHaveBeenCalled();
+  press('e');
+  expect(close).toHaveBeenCalledOnce();
+});
