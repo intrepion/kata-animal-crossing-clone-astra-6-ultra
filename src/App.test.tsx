@@ -1,4 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import ReactDOM from 'react-dom/client';
+import { chime, setAmbient } from './audio';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createNewGame, FURNITURE_INFO, STORAGE_KEY, VILLAGER_INFO } from './game/engine';
 import { WORLD_ENTITIES } from './game/world';
@@ -14,9 +16,10 @@ interface SceneHarness {
   snapshot: SceneSnapshot;
   player: Position;
   events: SceneEvent[];
+  interact: ReturnType<typeof vi.fn>;
 }
 
-const sceneHarness = vi.hoisted(() => ({ instances: [] as SceneHarness[], failRenderer: false }));
+const sceneHarness = vi.hoisted(() => ({ instances: [] as SceneHarness[], failRenderer: false, noPlacement: false, placement: { x: 2.5, z: 1.5 } }));
 
 // Exercise React and the real game engine through the renderer's public callbacks.
 // No canvas, WebGL context, browser driver, or network is created by this double.
@@ -46,12 +49,12 @@ vi.mock('./game/scene', () => ({
       this.events.push({ action: 'waypoint', point: { x, z }, location: this.snapshot.location ?? 'island', paused: this.snapshot.paused });
     }
     getPlayerPosition() { return this.player; }
-    getFurniturePosition() { return { x: 2.5, z: 1.5 }; }
-    getDecorationPosition() { return { x: 2, z: 4 }; }
+    getFurniturePosition() { return sceneHarness.noPlacement ? null : sceneHarness.placement; }
+    getDecorationPosition() { return sceneHarness.noPlacement ? null : { x: 2, z: 4 }; }
     setPlayer(position: Position) { this.player = position; }
     setCamera() {}
     playAction() {}
-    interact() {}
+    interact = vi.fn();
     destroy() {}
   },
 }));
@@ -60,9 +63,12 @@ vi.mock('./audio', () => ({ chime: vi.fn(), setAmbient: vi.fn() }));
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.clearAllMocks();
   localStorage.clear();
   sceneHarness.instances.length = 0;
   sceneHarness.failRenderer = false;
+  sceneHarness.noPlacement = false;
+  sceneHarness.placement = { x: 2.5, z: 1.5 };
 });
 afterEach(() => {
   cleanup();
@@ -192,6 +198,7 @@ describe('island life through the app', () => {
   it('lets keyboard players ask about and fulfill a neighbor request exactly once', () => {
     const state = createNewGame();
     state.inventory.peach = 3;
+    state.sound = true;
     seed(state);
     render(<App />);
     interact('mabel');
@@ -205,8 +212,10 @@ describe('island life through the app', () => {
     expect(screen.getByRole('button', { name: /Continue/ })).toBeTruthy();
     press('e');
     expect(screen.getByRole('button', { name: /I brought what you wanted/ })).toBeTruthy();
+    vi.mocked(chime).mockClear();
     press('e');
     press('e', true);
+    expect(chime).toHaveBeenCalledOnce();
     const delivered = persisted();
     expect(delivered.inventory.peach).toBe(0);
     expect(delivered.bells).toBe(state.bells + VILLAGER_INFO.mabel.request.reward);
@@ -455,4 +464,245 @@ it('shows a recovery option if the 3D renderer fails before saving progress', ()
   render(<App />);
   expect(screen.getByRole('button', { name: /try again/i })).toBeTruthy();
   expect(persisted().bells).toBe(800);
+});
+
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+
+it('connects the HUD and pocket controls to the world and restores focus within panels', () => {
+  render(<App />);
+  act(() => scene().options.onNear(entity('mabel')));
+  click(/Talk/);
+  expect(scene().interact).toHaveBeenCalledOnce();
+  click('Open island map');
+  expect(screen.getByRole('dialog', { name: 'Clover Island' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('dialog').parentElement!);
+  expect(screen.queryByRole('dialog')).toBeNull();
+
+  click('Choose a tool');
+  click('Close tool wheel');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  click('Choose a tool');
+  fireEvent.click(screen.getByRole('dialog').parentElement!);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  click('Open pockets');
+  click(/Bug net/);
+  expect(persisted().tool).toBe('net');
+  expect(screen.queryByRole('dialog')).toBeNull();
+
+  click('Open island phone');
+  click('How to play');
+  const panel = screen.getByRole('dialog');
+  const actions = within(panel).getAllByRole('button');
+  actions[0].focus();
+  fireEvent.keyDown(actions[0], { key: 'Tab', shiftKey: true });
+  expect(document.activeElement).toBe(actions.at(-1));
+  fireEvent.keyDown(actions.at(-1)!, { key: 'Tab' });
+  expect(document.activeElement).toBe(actions[0]);
+  click(/Let’s explore/);
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('reports missing tools, then adds real pickups to the pocket on success', () => {
+  render(<App />);
+  interact('butterfly-1');
+  expect(screen.getByRole('status').textContent).toMatch(/net/i);
+  click('Dismiss notification');
+  expect(screen.queryByRole('status')).toBeNull();
+  press('2');
+  interact('butterfly-1');
+  expect(screen.getByRole('dialog', { name: 'Your catch' }).textContent).toContain('butterfly');
+  click(/Into my pockets/);
+  press('4');
+  interact('rock-1');
+  press('1');
+  act(() => scene().options.onNear(entity('peach-1')));
+  act(() => scene().options.onNear(entity('peach-1')));
+  interact('peach-1');
+  interact('shell-1');
+  const saved = persisted();
+  expect(saved.inventory).toMatchObject({ butterfly: 1, stone: 2, peach: 2, shell: 1 });
+  click('Open pockets');
+  click('Peach, 2');
+  expect(screen.getByText('100 bells each')).toBeTruthy();
+});
+
+it('finds neighbors, tracks their favors, and lets the player decline until ready', () => {
+  const state = createNewGame();
+  state.met = ['Maple', 'Pip'];
+  state.friendships.mabel = 5;
+  state.requests.mabel = { day: 1, delivered: true };
+  seed(state);
+  render(<App />);
+  press('p');
+  click('Neighbors');
+  expect(screen.getByText(/already|helped out today/i)).toBeTruthy();
+  expect(screen.getByText(/You haven’t met yet/)).toBeTruthy();
+  click('Find Maple');
+  expect(scene().events).toContainEqual({ action: 'visit', id: 'mabel', location: 'island', paused: false });
+  interact('pip');
+  press('e');
+  click(/Need a hand/);
+  press('e');
+  click(/I’ll find/);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  interact('pip');
+  press('e');
+  click(/See you around/);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(persisted().inventory).toEqual(state.inventory);
+});
+
+it('arranges furniture with mouse and keyboard and leaves belongings intact when placement is blocked', () => {
+  const state = createNewGame();
+  state.furniture.chair = 1;
+  seed(state);
+  render(<App />);
+  press('b');
+  click('Decorate');
+  sceneHarness.noPlacement = true;
+  click(/Flower patch/);
+  expect(screen.getByRole('status').textContent).toContain('open patch of grass');
+  press('Escape');
+  interact('home');
+  click(/^Furnish/);
+  click(/Woven chair/);
+  expect(screen.getByRole('status').textContent).toContain('enough room');
+  expect(persisted().furniture.chair).toBe(1);
+  sceneHarness.noPlacement = false;
+  sceneHarness.placement = state.room.find((piece) => piece.id === 'starter-table')!;
+  click(/Woven chair/);
+  expect(screen.getByRole('status').textContent).toContain('in the way');
+  expect(persisted().furniture.chair).toBe(1);
+  sceneHarness.placement = { x: 2.5, z: 1.5 };
+  click(/Woven chair/);
+  expect(persisted().furniture.chair).toBe(0);
+  click(/^Furnish/);
+  click(/Woven chair/);
+  for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'r']) press(key);
+  for (const direction of ['back', 'forward', 'right']) click('Move furniture ' + direction);
+  click('Rotate furniture');
+  expect(persisted().room.find((piece) => piece.kind === 'chair')?.rotation).toBe(2);
+  click('Finish arranging');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  click(/^Furnish/);
+  click(/Woven chair/);
+  click('Put furniture in pockets');
+  expect(persisted().furniture.chair).toBe(1);
+  interact({ id: 'starter-bed', kind: 'bed', name: 'Rest', x: -2, z: -1 });
+  click('Arrange my room');
+  expect(screen.getByText('Make yourself at home')).toBeTruthy();
+  press('Escape');
+  click('Go outside');
+  expect(scene().snapshot.location).toBe('island');
+  interact('home');
+  interact({ id: 'home-exit', kind: 'exit', name: 'Go outside', x: 0, z: 3 });
+  expect(scene().snapshot.location).toBe('island');
+});
+
+it('mounts the island HUD from the application entry point', async () => {
+  const element = document.createElement('div');
+  element.id = 'root';
+  document.body.appendChild(element);
+  const createRoot = ReactDOM.createRoot;
+  let root: ReturnType<typeof createRoot> | undefined;
+  vi.spyOn(ReactDOM, 'createRoot').mockImplementation((container, options) => {
+    root = createRoot(container, options);
+    return root;
+  });
+  try {
+    await act(async () => { await import('./main'); });
+    expect(within(element).getByRole('button', { name: 'Open island phone' })).toBeTruthy();
+  } finally {
+    act(() => root?.unmount());
+    element.remove();
+  }
+});
+
+it('honors app shortcuts only in the correct context and keeps overlays accessible', () => {
+  const state = createNewGame();
+  state.sound = false;
+  state.inventory.flower = 0;
+  seed(state);
+  render(<App />);
+  for (const modifiers of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+    fireEvent.keyDown(document.body, { key: 'p', ...modifiers });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  }
+  press('f');
+  click(/Flower patch/);
+  expect(screen.getByRole('status').textContent).toContain('planted all');
+  press('Escape');
+  interact('mabel');
+  press('p');
+  expect(screen.getByRole('dialog', { name: /Conversation/ })).toBeTruthy();
+  press('e');
+  click('Close conversation');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  interact('mabel');
+  press('e');
+  click(/Need a hand/);
+  press('e');
+  click(/I’ll find 3 peach/);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  interact('home');
+  press('f');
+  expect(screen.getByText('Make yourself at home')).toBeTruthy();
+  press('Escape');
+  press('p');
+  click("Decorate");
+  expect(screen.getByText('Make yourself at home')).toBeTruthy();
+  press('Escape');
+  press('b');
+  click('Decorate');
+  expect(screen.getByText('Make yourself at home')).toBeTruthy();
+});
+
+it('leaves tool shortcuts alone when arranging furniture and reports a wall collision', () => {
+  render(<App />);
+  interact('home');
+  act(() => scene().options.onFurnitureSelect?.('starter-plant'));
+  press('2');
+  expect(persisted().tool).toBe('hand');
+  for (let n = 0; n < 5; n++) press('ArrowRight');
+  expect(screen.getByRole('status').textContent).toMatch(/wall/i);
+  expect(persisted().room.find((piece) => piece.id === 'starter-plant')?.x).toBeLessThan(4);
+});
+
+it('starts sound only when enabled and gives feedback for successful island actions', () => {
+  const state = createNewGame();
+  state.sound = false;
+  seed(state);
+  render(<App />);
+  fireEvent.pointerDown(document.body);
+  expect(setAmbient).not.toHaveBeenCalledWith(true);
+  press('p');
+  click('Settings');
+  click('Island sounds');
+  expect(setAmbient).toHaveBeenLastCalledWith(true);
+  expect(chime).toHaveBeenCalledOnce();
+  press('Escape');
+  press('b');
+  click('Flower seeds, 3');
+  expect(screen.getByText('Plant outside')).toBeTruthy();
+  click('Decorate');
+  click(/Flower patch/);
+  expect(chime).toHaveBeenCalledTimes(2);
+  expect(persisted().inventory.flower).toBe(2);
+  press('p');
+  click('Settings');
+  click('Island sounds');
+  expect(setAmbient).toHaveBeenLastCalledWith(false);
+  expect(chime).toHaveBeenCalledTimes(2);
+});
+
+it('can greet an unfamiliar visitor without inventing a favor', () => {
+  render(<App />);
+  interact({ id: 'visitor', kind: 'villager', name: 'Rowan', x: 0, z: 0 });
+  press('e');
+  expect(screen.getByRole('dialog', { name: 'Conversation with Rowan' })).toBeTruthy();
+  expect(screen.getByText(/Hi, I’m Rowan/)).toBeTruthy();
+  click(/Need a hand/);
+  expect(screen.getByText(/Hi, I’m Rowan/)).toBeTruthy();
+  click(/See you around/);
+  expect(screen.queryByRole('dialog')).toBeNull();
 });
